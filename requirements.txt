@@ -8,3 +8,8 @@ google-generativeai==0.8.6
 pydantic>=2.11.7,<3
 folium>=0.17,<1
 streamlit-folium>=0.23,<1
+google-api-python-client
+google-auth
+gspread
+gspread-dataframe
+requests

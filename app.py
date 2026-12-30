@@ -4,6 +4,7 @@ import streamlit.components.v1 as components
 import pandas as pd
 from supabase import create_client, Client
 from dotenv import load_dotenv
+from etl.ui_tab import render_etl_tab
 
 # Load environment variables from .env file for local development.
 # In a cloud or production environment (like Google Cloud Run), 
@@ -515,7 +516,14 @@ def main():
     df_full = st.session_state.df_full
 
     # Create Layout Tabs
-    tab_analisis, tab_mapa, tab_estatus, tab_chat, tab_syllabus = st.tabs(["🚀 Anàlisi", "🗺️ Mapa", "📊 Estatus", "💬 Anàlisi Semàntica", "📖 Syllabus"])
+    tab_analisis, tab_mapa, tab_estatus, tab_chat, tab_syllabus, tab_etl = st.tabs([
+        "🚀 Anàlisi"
+        , "🗺️ Mapa"
+        , "📊 Estatus"
+        , "💬 Anàlisi Semàntica"
+        , "📖 Syllabus"
+        , "🔄 Actualitzar Dades"
+    ])
     install_tab_persistence()
 
     # ---------------- TAB 1: ANÀLISI ----------------
@@ -2138,6 +2146,8 @@ def main():
                                 file_name="observacions_filtrades_ratpenats.csv",
                                 mime="text/csv"
                             )
+    with tab_etl:
+        render_etl_tab(supabase_client)
 
 if __name__ == "__main__":
     main()

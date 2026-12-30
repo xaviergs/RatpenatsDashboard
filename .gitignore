@@ -12,3 +12,6 @@ app.py.backup
 app_minimal.py
 app_ultra.py
 
+# Credencials i secrets (mai a GitHub)
+*.json
+.streamlit/secrets.toml
