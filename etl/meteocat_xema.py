@@ -95,10 +95,16 @@ def save_weather_observations(supabase, observations_list):
     return res.data
 
 
-def sync_weather_from_xema(supabase, api_key, max_days=25, log_cb=None, progress_cb=None):
+def sync_weather_from_xema(
+    supabase, api_key, max_days=25, log_cb=None, progress_cb=None, error_cb=None
+):
     metrics_map = get_weather_metrics_map(supabase)
     if not metrics_map:
         raise RuntimeError("No s'ha pogut carregar la taula weather_metrics de Supabase.")
+
+    _log(log_cb, "🔎 Consultant a Supabase quins dies falten dades meteorològiques...")
+    if progress_cb:
+        progress_cb(0.05, "Consultant dies pendents de meteorologia a Supabase...")
 
     res = (
         supabase.table("missing_weather_days")
@@ -107,40 +113,58 @@ def sync_weather_from_xema(supabase, api_key, max_days=25, log_cb=None, progress
         .execute()
     )
     pending_work = res.data or []
-    summary = {"pending_tasks": len(pending_work), "days_processed": 0, "hours_saved": 0, "stopped_reason": None}
+    summary = {
+        "pending_tasks": len(pending_work),
+        "days_processed": 0,
+        "hours_saved": 0,
+        "errors": 0,
+        "stopped_reason": None,
+    }
 
     if not pending_work:
-        _log(log_cb, "✅ Tot està al dia! No falten dades meteorològiques.")
+        _log(log_cb, "✅ Meteorologia al dia: no falta cap dia.")
         if progress_cb:
-            progress_cb(1.0, "Sense dies pendents.")
+            progress_cb(1.0, "Meteorologia al dia.")
         return summary
 
     unique_dates = sorted({item["observation_date"] for item in pending_work}, reverse=True)
     dates_to_process = unique_dates[:max_days]
     total_days = len(dates_to_process)
+    _log(log_cb, f"📅 S'han trobat {len(unique_dates)} dies pendents (es processaran fins a {total_days}).")
 
     for idx, current_date_str in enumerate(dates_to_process, start=1):
+        remaining = total_days - idx
         target_date = date.fromisoformat(current_date_str)
-        stations = [item["station_code"] for item in pending_work if item["observation_date"] == current_date_str]
-        _log(log_cb, f"📅 [{idx}/{total_days}] Processant {target_date} ({', '.join(stations)})...")
-        if progress_cb:
-            progress_cb(idx / total_days, f"Dia {idx}/{total_days}: {target_date}")
+        stations = [
+            item["station_code"] for item in pending_work if item["observation_date"] == current_date_str
+        ]
 
         for st_code in stations:
+            _log(log_cb, f"📡 Demanant dades a la XEMA: estació {st_code} · dia {target_date}...")
+            if progress_cb:
+                progress_cb(
+                    idx / total_days,
+                    f"Demanant dades a la XEMA: estació {st_code} · {target_date} (dia {idx}/{total_days}, en falten {remaining})",
+                )
             try:
                 data_to_save = fetch_xema_data(st_code, target_date, metrics_map, api_key, log_cb=log_cb)
                 if data_to_save:
                     save_weather_observations(supabase, data_to_save)
                     summary["hours_saved"] += len(data_to_save)
-                    _log(log_cb, f"   ✅ Estació {st_code}: {len(data_to_save)} hores gravades.")
+                    _log(log_cb, f"   ✅ Estació {st_code}: {len(data_to_save)} hores guardades.")
                 else:
-                    _log(log_cb, f"   ⚠️ Estació {st_code}: sense dades.")
+                    _log(log_cb, f"   ⚠️ Estació {st_code}: sense dades disponibles.")
             except PermissionError as e:
-                _log(log_cb, f"🛑 Aturant procés: {e}")
                 summary["stopped_reason"] = str(e)
+                summary["errors"] += 1
+                if error_cb:
+                    error_cb("Meteo XEMA", str(e), f"Estació {st_code} ({target_date})")
                 return summary
             except Exception as e:
+                summary["errors"] += 1
                 _log(log_cb, f"   ❌ Error estació {st_code}: {e}")
+                if error_cb:
+                    error_cb("Meteo XEMA", str(e), f"Estació {st_code} ({target_date})")
 
         summary["days_processed"] += 1
 

@@ -50,7 +50,9 @@ def get_location_map(supabase):
     return {item["location_code"]: item["id"] for item in (res.data or [])}
 
 
-def get_all_files_in_subfolders(drive_service, parent_id, location_map, log_cb=None):
+def get_all_files_in_subfolders(
+    drive_service, parent_id, location_map, log_cb=None, progress_cb=None
+):
     try:
         req = drive_service.files().get(fileId=parent_id, fields="name")
         res = execute_with_backoff(req, log_cb=log_cb)
@@ -58,6 +60,7 @@ def get_all_files_in_subfolders(drive_service, parent_id, location_map, log_cb=N
     except Exception:
         parent_folder_name = "Folder_Principal"
 
+    _log(log_cb, f"📂 Llistant carpetes dins de '{parent_folder_name}'...")
     query_folders = (
         f"'{parent_id}' in parents and mimeType = 'application/vnd.google-apps.folder' "
         "and trashed = false"
@@ -66,10 +69,19 @@ def get_all_files_in_subfolders(drive_service, parent_id, location_map, log_cb=N
 
     all_files_data = []
     valid_folders = [f for f in subfolders if f["name"] in location_map]
-    _log(log_cb, f"🔍 Explorant {len(valid_folders)} carpetes de localització vàlides...")
+    total_folders = len(valid_folders)
+    _log(log_cb, f"🔍 S'exploraran {total_folders} carpetes de localització seleccionades...")
 
-    for folder in valid_folders:
+    for idx, folder in enumerate(valid_folders, start=1):
         location_name = folder["name"]
+        remaining = total_folders - idx
+        _log(log_cb, f"📁 [{idx}/{total_folders}] Explorant carpeta '{location_name}'...")
+        if progress_cb and total_folders > 0:
+            progress_cb(
+                idx / total_folders,
+                f"Buscant a la carpeta '{location_name}' ({idx}/{total_folders}, en falten {remaining})...",
+            )
+
         query_contents = f"'{folder['id']}' in parents and trashed = false"
         try:
             items = _list_drive_items(
@@ -121,7 +133,6 @@ def get_all_files_in_subfolders(drive_service, parent_id, location_map, log_cb=N
                         })
 
     return all_files_data
-
 
 def get_existing_drive_ids(supabase):
     """Recupera tots els drive_id registrats a file_registry amb paginació."""
@@ -281,18 +292,48 @@ def insert_observations_to_supabase(supabase, df_clean, drive_id, folder_name, l
         return False, str(e)
 
 
-def sync_bats_from_drive(supabase, drive_service, parent_folder_id, log_cb=None, progress_cb=None):
+def sync_bats_from_drive(
+    supabase,
+    drive_service,
+    parent_folder_id,
+    selected_location_codes=None,
+    log_cb=None,
+    progress_cb=None,
+    error_cb=None,
+):
     """Flux complet de sincronització de CSVs de Drive cap a Supabase."""
     location_map = get_location_map(supabase)
-    _log(log_cb, f"✅ {len(location_map)} localitzacions actives carregades.")
 
-    all_files = get_all_files_in_subfolders(drive_service, parent_folder_id, location_map, log_cb=log_cb)
+    if selected_location_codes is not None:
+        selected_set = set(selected_location_codes)
+        location_map = {k: v for k, v in location_map.items() if k in selected_set}
+
+    if not location_map:
+        _log(log_cb, "⚠️ No hi ha cap localització seleccionada per explorar.")
+        if progress_cb:
+            progress_cb(1.0, "Cap localització seleccionada.")
+        return {"total_drive": 0, "new_found": 0, "processed": 0, "skipped": 0, "errors": 0}
+
+    def scan_progress(sub_pct, text):
+        if progress_cb:
+            progress_cb(0.05 + sub_pct * 0.40, text)
+
+    all_files = get_all_files_in_subfolders(
+        drive_service,
+        parent_folder_id,
+        location_map,
+        log_cb=log_cb,
+        progress_cb=scan_progress,
+    )
+
+    if progress_cb:
+        progress_cb(0.48, "Comparant fitxers trobats amb els ja registrats a Supabase...")
     existing_ids = get_existing_drive_ids(supabase)
     new_files = [f for f in all_files if f["drive_id"] not in existing_ids]
 
     _log(
         log_cb,
-        f"📊 Balanç: {len(all_files)} fitxers al Drive, {len(existing_ids)} ja a la BD. Nous: {len(new_files)}",
+        f"📊 Balanç Drive: {len(all_files)} fitxers trobats, {len(existing_ids)} ja a la BD, {len(new_files)} nous.",
     )
 
     summary = {
@@ -305,15 +346,19 @@ def sync_bats_from_drive(supabase, drive_service, parent_folder_id, log_cb=None,
 
     if not new_files:
         if progress_cb:
-            progress_cb(1.0, "Tot està al dia!")
+            progress_cb(1.0, "No s'han trobat fitxers nous a les carpetes seleccionades.")
         return summary
 
     total = len(new_files)
     for idx, f in enumerate(new_files, start=1):
-        label = f"[{idx}/{total}] {f['location']} / {f['file_name']}"
-        _log(log_cb, f"📦 Processant {label}")
+        remaining = total - idx
+        context = f"{f['location']} / {f['file_name']}"
+        _log(log_cb, f"📦 [{idx}/{total}] Carregant fitxer '{f['file_name']}' ({f['location']})...")
         if progress_cb:
-            progress_cb(idx / total, f"Processant {label}")
+            progress_cb(
+                0.50 + (idx / total) * 0.50,
+                f"Processant fitxer {idx}/{total} (en falten {remaining}): {f['file_name']} ({f['location']})",
+            )
 
         try:
             update_file_status(supabase, f, location_map, status="processing")
@@ -329,20 +374,22 @@ def sync_bats_from_drive(supabase, drive_service, parent_folder_id, log_cb=None,
                 if ok:
                     update_file_status(supabase, f, location_map, status="completed")
                     summary["processed"] += 1
-                    _log(log_cb, f"   ✅ Fet ({len(df_clean)} registres).")
+                    _log(log_cb, f"   ✅ Guardats {len(df_clean)} registres.")
                 else:
                     update_file_status(supabase, f, location_map, status="error", error_msg=err)
                     summary["errors"] += 1
-                    _log(log_cb, f"   ❌ Error inserint: {err}")
+                    if error_cb:
+                        error_cb("Drive → Supabase", str(err), context)
             else:
                 update_file_status(
                     supabase, f, location_map, status="completed", error_msg="Sense observacions vàlides"
                 )
                 summary["skipped"] += 1
-                _log(log_cb, "   ℹ️ Saltat (sense observacions vàlides).")
+                _log(log_cb, "   ℹ️ Sense observacions vàlides.")
         except Exception as e:
             update_file_status(supabase, f, location_map, status="error", error_msg=str(e))
             summary["errors"] += 1
-            _log(log_cb, f"   ❌ Error crític: {e}")
+            if error_cb:
+                error_cb("Drive → Supabase", str(e), context)
 
     return summary
